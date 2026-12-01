@@ -1,0 +1,12 @@
+# Solo se envía al build lo necesario (pom.xml + src)
+target/
+.git/
+.github/
+.idea/
+.vscode/
+*.iml
+*.md
+data/
+postman/
+Dockerfile
+.dockerignore

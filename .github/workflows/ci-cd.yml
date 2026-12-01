@@ -1,0 +1,138 @@
+# =====================================================================
+# CI/CD del microservicio eventpass-ordenes
+#
+#   1. build-test : compila y ejecuta las pruebas (JUnit + MockMvc)
+#   2. imagen     : construye la imagen Docker y la publica en Docker Hub
+#                   con dos etiquetas: sha-<commit> (trazabilidad) y latest
+#   3. deploy     : actualiza el servicio en el cluster Docker Swarm (EC2)
+#                   con rolling update y verifica que responda a través
+#                   del API Gateway (prueba de humo)
+#
+# develop -> build, test e imagen | main -> además despliega en la nube
+# =====================================================================
+name: CI/CD eventpass-ordenes
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  SERVICIO: ordenes
+  RUTA_PRUEBA: /api/ordenes
+
+jobs:
+  build-test:
+    name: Build y test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Compilar y ejecutar pruebas
+        run: mvn -B verify
+
+      - name: Publicar reporte de pruebas
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reporte-pruebas
+          path: target/surefire-reports/
+
+  imagen:
+    name: Imagen Docker
+    needs: build-test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.vars.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Variables
+        id: vars
+        run: |
+          echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "imagen=${{ secrets.DOCKERHUB_USERNAME }}/eventpass-${SERVICIO}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Construir y publicar
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          build-args: VERSION=${{ steps.vars.outputs.tag }}
+          tags: |
+            ${{ steps.vars.outputs.imagen }}:${{ steps.vars.outputs.tag }}
+            ${{ steps.vars.outputs.imagen }}:${{ github.ref_name == 'main' && 'latest' || 'develop' }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: Desplegar en Swarm (AWS)
+    needs: imagen
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: aws-academy
+    steps:
+      - name: Llave SSH del cluster
+        run: |
+          install -m 600 /dev/null ~/llave.pem
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/llave.pem
+
+      - name: Rolling update del servicio
+        id: update
+        env:
+          HOST: ${{ secrets.SWARM_MANAGER_HOST }}
+          IMAGEN: ${{ secrets.DOCKERHUB_USERNAME }}/eventpass-${{ env.SERVICIO }}:${{ needs.imagen.outputs.tag }}
+        run: |
+          SSH="ssh -i $HOME/llave.pem -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 ec2-user@$HOST"
+          if ! $SSH "docker service inspect eventpass_$SERVICIO" > /dev/null 2>&1; then
+            echo "::warning::El stack aún no existe en Swarm: lo crea el pipeline de eventpass-infra con la imagen latest."
+            echo "desplegado=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Swarm reemplaza una réplica a la vez (start-first) y hace rollback si falla el healthcheck
+          $SSH "docker service update --image $IMAGEN --with-registry-auth --detach=false eventpass_$SERVICIO \
+                && docker service ps eventpass_$SERVICIO --filter desired-state=running"
+          echo "desplegado=true" >> "$GITHUB_OUTPUT"
+
+      - name: Prueba de humo a través del API Gateway
+        if: steps.update.outputs.desplegado == 'true'
+        env:
+          API_URL: ${{ secrets.API_URL }}
+          API_KEY: ${{ secrets.API_KEY }}
+        run: |
+          for intento in 1 2 3 4 5 6; do
+            codigo=$(curl -s -o respuesta.json -w '%{http_code}' -H "x-api-key: $API_KEY" "$API_URL$RUTA_PRUEBA")
+            echo "Intento $intento: HTTP $codigo"
+            if [ "$codigo" = "200" ]; then head -c 400 respuesta.json; echo; exit 0; fi
+            sleep 10
+          done
+          exit 1
+
+      - name: Resumen
+        run: |
+          echo "### eventpass-$SERVICIO desplegado" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Imagen: \`${{ needs.imagen.outputs.tag }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Commit: ${{ github.sha }}" >> "$GITHUB_STEP_SUMMARY"
